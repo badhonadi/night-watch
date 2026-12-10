@@ -121,3 +121,115 @@ def test_compiler_conventions_and_unknown_fact() -> None:
     assert reasons == ["SOCIAL_ENGINEERING_SCAM"]
     assert facts == {}
 
+
+def test_official_r1_and_r2_ast_and_spoken_groups() -> None:
+    import json
+    from pathlib import Path
+
+    fixture = json.loads((Path(__file__).parent / "fixtures" / "Night_Watch_Night_0.json").read_text(encoding="utf-8"))
+    r1 = compile_ruleset(fixture["deliveries"][0]["event"]["config"]["rules"])
+    r2 = compile_ruleset(fixture["deliveries"][4]["event"]["rules"])
+
+    expected_ato_02_when = {
+        "all": [
+            {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60},
+            {"fact": "counterparty.is_new", "op": "eq", "value": True},
+            {
+                "any": [
+                    {"fact": "event.amount", "op": "gte", "value": 50000},
+                    {"fact": "f.out_count_10m", "op": "gte", "value": 1},
+                ]
+            },
+        ]
+    }
+    assert r1.rules[0].when == expected_ato_02_when
+    assert r1.rules[0].then.decision == "DECLINE"
+    assert r1.rules[0].then.reason == "ACCOUNT_TAKEOVER"
+    assert r1.rules[0].then.freeze is True
+    assert r1.rules[0].stop is True
+
+    assert r2.rules[0].when == expected_ato_02_when
+    assert r2.rules[0].then.decision == "DECLINE"
+    assert r2.rules[0].then.reason == "ACCOUNT_TAKEOVER"
+    assert r2.rules[0].then.freeze is True
+    assert r2.rules[0].stop is True
+
+    assert r2.rules[1].when == {
+        "all": [
+            {"fact": "f.failed_logins_45m", "op": "gte", "value": 2},
+            {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60},
+        ]
+    }
+    assert r2.rules[1].then.decision == "HOLD"
+    assert r2.rules[1].then.reason == "ACCOUNT_TAKEOVER"
+    assert r2.rules[1].then.freeze is False
+    assert r2.rules[1].stop is False
+
+    # Test quoted commas and 'all of these:' with contains_any
+    r_quoted = compile_ruleset({
+        "version": "V-Q",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R-Q",
+                "priority": 1,
+                "enabled": True,
+                "text": 'If all of these: the memo contains any of these, ignoring case: "a, b", "c", and the amount is 100 Taka or more, then hold it for the analysts as mule activity, and keep checking the rest.',
+            }
+        ],
+    })
+    assert r_quoted.rules[0].when == {
+        "all": [
+            {"fact": "event.memo", "op": "contains_any", "value": ["a, b", "c"]},
+            {"fact": "event.amount", "op": "gte", "value": 100},
+        ]
+    }
+
+
+def test_compiler_groups_parens_lists_and_is_equality() -> None:
+    rs = compile_ruleset({
+        "version": "V-SYNTAX",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R-1",
+                "priority": 1,
+                "enabled": True,
+                "text": 'If all of these: the amount is 50000 or more, the memo is missing or null, and the merchant\'s category is one of: "blocked", "suspicious", then hold it for the analysts as card testing, and keep checking the rest.',
+            },
+            {
+                "id": "R-2",
+                "priority": 2,
+                "enabled": True,
+                "text": "If (either the amount is 50000 or more or the memo is missing or null) and both whether the payee is new is false and this transfer's rail is NPSB, then decline it as mule activity, and don't check any further rules.",
+            },
+        ],
+    })
+
+    assert rs.rules[0].when == {
+        "all": [
+            {"fact": "event.amount", "op": "gte", "value": 50000},
+            {"fact": "event.memo", "op": "is_missing", "value": None},
+            {"fact": "event.merchant.category", "op": "in", "value": ["blocked", "suspicious"]},
+        ]
+    }
+
+    assert rs.rules[1].when == {
+        "all": [
+            {
+                "any": [
+                    {"fact": "event.amount", "op": "gte", "value": 50000},
+                    {"fact": "event.memo", "op": "is_missing", "value": None},
+                ]
+            },
+            {
+                "all": [
+                    {"fact": "counterparty.is_new", "op": "eq", "value": False},
+                    {"fact": "event.rail", "op": "eq", "value": "NPSB"},
+                ]
+            },
+        ]
+    }
+
+
+

@@ -67,7 +67,7 @@ def _extract_outcome_and_condition(text: str) -> tuple[str, RuleOutcome, bool]:
             flags=re.IGNORECASE,
         )
         m_out_first = re.match(
-            r"^((?:approve|hold|decline)\s+it\b.+?)\s+(?:when|if)\s+(?:(?:three|two|four|five|\d+)\s+things\s+come\s+together:\s*)?(.+)$",
+            r"^((?:approve|hold|decline)\s+it\b.+?)\s+(?:when|if)\s+(.+)$",
             cleaned,
             flags=re.IGNORECASE | re.DOTALL,
         )
@@ -264,8 +264,125 @@ def _split_top_level(text: str, sep_words: tuple[str, ...]) -> list[str]:
     return parts
 
 
+def _split_group_items(inner: str) -> list[str]:
+    """
+    Split a spoken list ('all of these: A, B, and C' / 'three things come together: A, B, and C')
+    on top-level ',', 'and', 'or', while preserving 'X or more/less', 'missing or null',
+    'both...and', 'either...or', parentheticals, and list-operator values.
+    """
+    parts: list[str] = []
+    buf: list[str] = []
+    depth_paren = 0
+    depth_pair = 0
+
+    tokens = re.split(r"(\s+|,|\(|\))", inner)
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "(":
+            depth_paren += 1
+            buf.append(tok)
+        elif tok == ")":
+            depth_paren = max(0, depth_paren - 1)
+            buf.append(tok)
+        else:
+            tl = tok.lower()
+            if depth_paren == 0:
+                if tl == "or":
+                    next_non_ws = ""
+                    for j in range(i + 1, len(tokens)):
+                        if tokens[j].strip() and tokens[j] != ",":
+                            next_non_ws = tokens[j].lower()
+                            break
+                    if next_non_ws in ("more", "less", "null"):
+                        buf.append(tok)
+                        i += 1
+                        continue
+
+                if tl == "both":
+                    next_non_ws = ""
+                    for j in range(i + 1, len(tokens)):
+                        if tokens[j].strip() and tokens[j] != ",":
+                            next_non_ws = tokens[j].lower()
+                            break
+                    if next_non_ws != "of":
+                        depth_pair += 1
+                    buf.append(tok)
+                elif tl == "either":
+                    depth_pair += 1
+                    buf.append(tok)
+                elif tl in ("and", "or") and depth_pair > 0:
+                    depth_pair -= 1
+                    buf.append(tok)
+                elif tl in ("and", "or") and depth_pair == 0:
+                    part = "".join(buf).strip().strip(",").strip()
+                    if part:
+                        parts.append(part)
+                    buf = []
+                elif tok == "," and depth_pair == 0:
+                    cur_text = "".join(buf).lower()
+                    in_list_op = (
+                        "contains any of these" in cur_text
+                        or "is one of" in cur_text
+                        or "is none of" in cur_text
+                    )
+                    next_non_ws = ""
+                    for j in range(i + 1, len(tokens)):
+                        if tokens[j].strip():
+                            next_non_ws = tokens[j].lower()
+                            break
+                    # Don't split ', ignoring case:' or list items inside 'is one of: "a", "b"'
+                    if in_list_op and (
+                        next_non_ws == "ignoring"
+                        or next_non_ws.startswith("__q")
+                        or next_non_ws.lstrip("-").isdigit()
+                        or next_non_ws in {
+                            "npsb", "beftn", "rtgs", "internal", "online", "pos",
+                            "fraud", "legit", "student", "salaried", "business",
+                            "elderly", "general", "18-25", "26-35", "36-45", "46-59", "60+",
+                        }
+                    ):
+                        buf.append(tok)
+                    elif next_non_ws in ("and", "or"):
+                        # Let the upcoming 'and'/'or' perform the split cleanly
+                        pass
+                    else:
+                        part = "".join(buf).strip().strip(",").strip()
+                        if part:
+                            parts.append(part)
+                        buf = []
+                else:
+                    buf.append(tok)
+            else:
+                buf.append(tok)
+        i += 1
+    last = "".join(buf).strip().strip(",").strip()
+    if last:
+        parts.append(last)
+    return parts
+
+
+def _strip_outer_parens(s: str) -> str:
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        matched = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    matched = False
+                    break
+        if matched and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
 def _parse_condition(text: str, literals: list[str]) -> dict[str, Any]:
-    s = text.strip().rstrip(".").strip()
+    s = _strip_outer_parens(text.strip().rstrip(".").strip())
     sl = s.lower()
 
     # Empty list of conditions
@@ -292,9 +409,7 @@ def _parse_condition(text: str, literals: list[str]) -> dict[str, Any]:
     if m_group:
         kind = "any" if "any" in m_group.group(1).lower() else "all"
         inner = m_group.group(2)
-        children = _split_top_level(inner, ("and", "or"))
-        if len(children) == 1 and "," in inner:
-            children = [c.strip() for c in inner.split(",") if c.strip()]
+        children = _split_group_items(inner)
         return {kind: [_parse_condition(c, literals) for c in children]}
 
     # Check top-level "and"
@@ -507,7 +622,11 @@ def _parse_leaf(clause: str, literals: list[str]) -> dict[str, Any]:
         fact = "__unknown__"
 
     # Special shorthands
-    if fact == "counterparty.is_new" and ("never paid before" in sl or "payee is new" in sl) and "equals" not in sl and "not" not in sl:
+    if (
+        fact == "counterparty.is_new"
+        and ("never paid before" in sl or "payee is new" in sl)
+        and not re.search(r"\b(?:equals|is\s+equal\s+to|is\s+true|is\s+false|not)\b", sl)
+    ):
         return {"fact": "counterparty.is_new", "op": "eq", "value": True}
     if fact == "event.customer.age_band" and "aged 60 or more" in sl:
         return {"fact": "event.customer.age_band", "op": "eq", "value": "60+"}
@@ -570,8 +689,10 @@ def _parse_leaf(clause: str, literals: list[str]) -> dict[str, Any]:
     if m_neq:
         return {"fact": fact, "op": "neq", "value": _unmask_value(m_neq.group(1), literals)}
 
-    # eq
-    m_eq = re.search(r"(?:equals|is\s+equal\s+to|sent\s+by|is)\s+(.+)$", s, flags=re.IGNORECASE)
+    # eq (prefer explicit 'equals' / 'is equal to' before bare 'is')
+    m_eq = re.search(r"(?:equals|is\s+equal\s+to)\s+(.+)$", s, flags=re.IGNORECASE)
+    if not m_eq:
+        m_eq = re.search(r".*\b(?:sent\s+by|is)\b\s+(.+)$", s, flags=re.IGNORECASE)
     if m_eq:
         return {"fact": fact, "op": "eq", "value": _unmask_value(m_eq.group(1), literals)}
 

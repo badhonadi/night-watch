@@ -153,6 +153,15 @@ def _validate_config(obj: dict[str, Any]) -> None:
     _require_dict(cfg, "rules")
 
 
+def validate_envelope_identity(payload: Any) -> tuple[str, int]:
+    """Validate minimal envelope identity (JSON object, session_id, seq)."""
+    if type(payload) is not dict:
+        raise RequestValidationError(400, "MALFORMED_JSON")
+    session_id = _require_str(payload, "session_id")
+    seq = _require_int(payload, "seq", min_val=1)
+    return session_id, seq
+
+
 def validate_envelope_and_type(payload: Any) -> tuple[str, int, str, datetime]:
     """Validate JSON object, envelope fields, and event type. Returns (session_id, seq, type, ts)."""
     if type(payload) is not dict:

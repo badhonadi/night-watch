@@ -10,6 +10,7 @@ from app.rule_engine.compiler import CompilationError
 from app.validation import (
     RequestValidationError,
     validate_envelope_and_type,
+    validate_envelope_identity,
     validate_event_body,
 )
 
@@ -101,9 +102,10 @@ class SessionManager:
             return
 
     async def handle_event(self, payload: Any) -> tuple[int, dict[str, Any]]:
-        session_id, seq, ev_type, ts = validate_envelope_and_type(payload)
+        session_id, seq = validate_envelope_identity(payload)
+        raw_type = payload.get("type")
 
-        if ev_type == "SESSION_START":
+        if raw_type == "SESSION_START":
             async with self._global_lock:
                 existing = self._sessions.get(session_id)
                 if existing is not None:
@@ -114,6 +116,7 @@ class SessionManager:
                             raise RequestValidationError(409, "PAYLOAD_MISMATCH")
                         raise RequestValidationError(409, "STALE_SEQ")
 
+                _, _, ev_type, ts = validate_envelope_and_type(payload)
                 validate_event_body(payload, ev_type, None)
                 bank = BankNightState(payload["config"])
                 session = NightSession(bank)
@@ -133,13 +136,13 @@ class SessionManager:
 
         session = self._sessions.get(session_id)
         if session is None:
+            # Still validate envelope/type so e.g. UNKNOWN_TYPE on unknown session or MISSING_FIELD works cleanly
+            validate_envelope_and_type(payload)
             raise RequestValidationError(400, "UNKNOWN_SESSION")
 
         wait_future: asyncio.Future[tuple[int, dict[str, Any]]] | None = None
 
         async with session.lock:
-            validate_event_body(payload, ev_type, session.bank.known_accounts)
-
             if seq in session.stored_responses:
                 if json_equal(session.stored_payloads[seq], payload):
                     return session.stored_responses[seq]
@@ -150,18 +153,20 @@ class SessionManager:
                     wait_future = session.pending[seq].future
                 else:
                     raise RequestValidationError(409, "PAYLOAD_MISMATCH")
-
-            elif seq < session.next_seq:
-                raise RequestValidationError(409, "STALE_SEQ")
-
-            elif seq == session.next_seq:
-                res = self._process_single(session, seq, ts, payload)
-                session.next_seq += 1
-                self._drain_pending(session)
-                self._reset_gap_timer(session)
-                return res
-
             else:
+                _, _, ev_type, ts = validate_envelope_and_type(payload)
+                validate_event_body(payload, ev_type, session.bank.known_accounts)
+
+                if seq < session.next_seq:
+                    raise RequestValidationError(409, "STALE_SEQ")
+
+                if seq == session.next_seq:
+                    res = self._process_single(session, seq, ts, payload)
+                    session.next_seq += 1
+                    self._drain_pending(session)
+                    self._reset_gap_timer(session)
+                    return res
+
                 # seq > session.next_seq: buffer and wait
                 loop = asyncio.get_running_loop()
                 wait_future = loop.create_future()

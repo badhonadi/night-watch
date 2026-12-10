@@ -97,3 +97,82 @@ def test_concurrent_sessions_isolated() -> None:
             assert slow_resp.status_code == 200
 
     asyncio.run(_run())
+
+
+def test_duplicate_payload_mismatch_invalid_field_and_no_double_debit() -> None:
+    async def _run() -> None:
+        app = create_app()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.post("/decide", json=_start("S-IDEM", gap_timeout_ms=150))).status_code == 200
+
+            bill = {
+                "session_id": "S-IDEM",
+                "seq": 2,
+                "type": "BILL_PAY",
+                "ts": "2026-12-10T22:05:00+06:00",
+                "received_at": "2026-12-10T22:05:00+06:00",
+                "customer": {
+                    "id": "C-1",
+                    "segment": "GENERAL",
+                    "age_band": "26-35",
+                    "account_age_days": 100,
+                    "last_active_days": 1,
+                    "avg_monthly_out": 5000,
+                    "home_geo": "Dhaka",
+                },
+                "account_id": "A-1",
+                "amount": 2500,
+                "biller_category": "ELECTRICITY",
+            }
+            r2 = await client.post("/decide", json=bill)
+            assert r2.status_code == 200
+            assert r2.json()["balance_after"] == 7500
+
+            # Rules update at seq 3 that would DECLINE bills >= 1000
+            ru = {
+                "session_id": "S-IDEM",
+                "seq": 3,
+                "type": "RULES_UPDATE",
+                "ts": "2026-12-10T22:06:00+06:00",
+                "received_at": "2026-12-10T22:06:00+06:00",
+                "rules": {
+                    "version": "R-2",
+                    "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [
+                        {
+                            "id": "R-DECLINE",
+                            "priority": 1,
+                            "enabled": True,
+                            "text": "If the amount is 1000 Taka or more, then decline it as card testing, and don't check any further rules.",
+                        }
+                    ],
+                },
+            }
+            assert (await client.post("/decide", json=ru)).status_code == 200
+
+            # Exact duplicate of seq 2 after RULES_UPDATE -> must return original APPROVE & balance_after=7500
+            r2_dup = await client.post("/decide", json=bill)
+            assert r2_dup.status_code == 200
+            assert r2_dup.json() == r2.json()
+
+            # Changed amount on seq 2 -> 409 PAYLOAD_MISMATCH
+            bill_changed = dict(bill, amount=3000)
+            r2_diff = await client.post("/decide", json=bill_changed)
+            assert r2_diff.status_code == 409
+            assert r2_diff.json() == {"error": "PAYLOAD_MISMATCH"}
+
+            # Changed field that is itself invalid (amount=0) on seq 2 -> 409 PAYLOAD_MISMATCH (NOT 400!)
+            bill_invalid = dict(bill, amount=0)
+            r2_inv = await client.post("/decide", json=bill_invalid)
+            assert r2_inv.status_code == 409
+            assert r2_inv.json() == {"error": "PAYLOAD_MISMATCH"}
+
+            # Verify balance was NOT debited twice by sending seq 4
+            bill4 = dict(bill, seq=4, ts="2026-12-10T22:07:00+06:00", amount=500)
+            r4 = await client.post("/decide", json=bill4)
+            assert r4.status_code == 200
+            assert r4.json()["balance_after"] == 7000
+
+    asyncio.run(_run())
+

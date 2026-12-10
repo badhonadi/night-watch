@@ -160,3 +160,131 @@ def test_hold_capacity_freeze_verdicts_and_internal_transfer() -> None:
     assert r7.json()["decision"] == "DECLINE"
     assert r7.json()["reason_codes"] == ["ACCOUNT_FROZEN"]
     assert "facts" not in r7.json()
+
+    # seq 8: Frozen account still receives money in (REMITTANCE_IN)
+    rem8 = {
+        "session_id": "S-BANK",
+        "seq": 8,
+        "type": "REMITTANCE_IN",
+        "ts": "2026-12-10T22:40:00+06:00",
+        "received_at": "2026-12-10T22:40:00+06:00",
+        "customer": _cust(),
+        "account_id": "A-1",
+        "amount": 2500,
+        "source_country": "UAE",
+    }
+    r8 = client.post("/decide", json=rem8)
+    assert r8.status_code == 200
+    assert r8.json()["decision"] == "APPROVE"
+    assert r8.json()["balance_after"] == 15000
+
+
+def test_compilation_failed_422_semantics_and_confirmed_fraud() -> None:
+    client = TestClient(create_app())
+
+    # 1. Failed SESSION_START (422) -> night still exists with config/accounts, uses default
+    bad_start = {
+        "session_id": "S-422",
+        "seq": 1,
+        "type": "SESSION_START",
+        "ts": "2026-12-10T22:00:00+06:00",
+        "received_at": "2026-12-10T22:00:00+06:00",
+        "config": {
+            "night_start": "2026-12-10T22:00:00+06:00",
+            "night_end": "2026-12-11T04:00:00+06:00",
+            "hold_capacity_per_hour": 5,
+            "gap_timeout_ms": 1500,
+            "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 10000}],
+            "rules": {
+                "version": "R-BAD",
+                "default": {"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER"},
+                "rules": [{"id": "R-1", "priority": 1, "enabled": True, "text": "unparseable gibberish"}],
+            },
+        },
+    }
+    r1 = client.post("/decide", json=bad_start)
+    assert r1.status_code == 422
+    assert r1.json() == {"error": "COMPILATION_FAILED"}
+    # Duplicate of failed SESSION_START gets same 422
+    assert client.post("/decide", json=bad_start).status_code == 422
+
+    # seq 2 uses default (HOLD ACCOUNT_TAKEOVER)
+    t2 = {
+        "session_id": "S-422",
+        "seq": 2,
+        "type": "TRANSFER",
+        "ts": "2026-12-10T22:05:00+06:00",
+        "received_at": "2026-12-10T22:05:00+06:00",
+        "customer": _cust(),
+        "account_id": "A-1",
+        "amount": 1000,
+        "rail": "NPSB",
+        "device_id": "D-1",
+        "geo": "Dhaka",
+        "counterparty": {"account_id": "X-FRAUD", "bank": "EB", "name": "Bad", "first_seen": None},
+    }
+    r2 = client.post("/decide", json=t2)
+    assert r2.status_code == 200
+    assert r2.json()["decision"] == "HOLD"
+    assert r2.json()["balance_after"] == 9000
+
+    # seq 3: valid RULES_UPDATE checking counterparty.confirmed_fraud
+    ru3 = {
+        "session_id": "S-422",
+        "seq": 3,
+        "type": "RULES_UPDATE",
+        "ts": "2026-12-10T22:06:00+06:00",
+        "received_at": "2026-12-10T22:06:00+06:00",
+        "rules": {
+            "version": "R-GOOD",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-CF",
+                    "priority": 1,
+                    "enabled": True,
+                    "text": "If the payee is confirmed as fraud equals true, then decline it as mule activity, and don't check any further rules.",
+                }
+            ],
+        },
+    }
+    assert client.post("/decide", json=ru3).status_code == 200
+
+    # seq 4: failed RULES_UPDATE (422) -> previous valid ruleset (R-GOOD) stays active
+    ru4_bad = {
+        "session_id": "S-422",
+        "seq": 4,
+        "type": "RULES_UPDATE",
+        "ts": "2026-12-10T22:07:00+06:00",
+        "received_at": "2026-12-10T22:07:00+06:00",
+        "rules": {
+            "version": "R-BAD2",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [{"id": "R-X", "priority": 1, "enabled": True, "text": "invalid text"}],
+        },
+    }
+    r4 = client.post("/decide", json=ru4_bad)
+    assert r4.status_code == 422
+    assert client.post("/decide", json=ru4_bad).status_code == 422
+
+    # seq 5: ANALYST_VERDICT FRAUD on seq 2 -> releases 1000 back to A-1 AND marks X-FRAUD
+    v5 = {
+        "session_id": "S-422",
+        "seq": 5,
+        "type": "ANALYST_VERDICT",
+        "ts": "2026-12-10T22:08:00+06:00",
+        "received_at": "2026-12-10T22:08:00+06:00",
+        "ref_seq": 2,
+        "verdict": "FRAUD",
+    }
+    assert client.post("/decide", json=v5).status_code == 200
+
+    # seq 6: Transfer to X-FRAUD -> R-GOOD is still active, declines with MULE_ACTIVITY, balance_after=10000
+    t6 = dict(t2, seq=6, ts="2026-12-10T22:09:00+06:00", amount=500)
+    r6 = client.post("/decide", json=t6)
+    assert r6.status_code == 200
+    assert r6.json()["decision"] == "DECLINE"
+    assert r6.json()["reason_codes"] == ["MULE_ACTIVITY"]
+    assert r6.json()["balance_after"] == 10000
+    assert r6.json()["facts"] == {"counterparty.confirmed_fraud": True}
+
